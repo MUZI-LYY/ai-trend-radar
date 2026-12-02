@@ -4,9 +4,10 @@ import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import ts from 'typescript';
 const directory=await mkdtemp(join(tmpdir(),'radar-history-'));
-let replayHistory,historyTotal,compareNames,aggregateDailyBoards,dailyLeaders;
+let replayHistory,historyTotal,compareNames,aggregateDailyBoards,dailyLeaders,weekStart;
 try {
  for(const module of ['ranking','history','weekly']) {
   const source=await readFile(new URL(`../src/${module}.ts`,import.meta.url),'utf8');
@@ -14,10 +15,30 @@ try {
   await writeFile(join(directory,module+'.mjs'),compiled);
  }
  ({replayHistory,historyTotal}=await import(pathToFileURL(join(directory,'history.mjs')).href));
- ({compareNames,dailyLeaders}=await import(pathToFileURL(join(directory,'ranking.mjs')).href));
+ ({compareNames,dailyLeaders,weekStart}=await import(pathToFileURL(join(directory,'ranking.mjs')).href));
  ({aggregateDailyBoards}=await import(pathToFileURL(join(directory,'weekly.mjs')).href));
 } finally {await rm(directory,{recursive:true,force:true})}
-const latest=JSON.parse(await readFile(new URL('../public/data/latest.json',import.meta.url),'utf8'));
+// Read the real latest dataset one shard at a time to stay within Node's string limit.
+async function readLatestFixture() {
+ const shards = new URL('../data/latest-shards/', import.meta.url);
+ const metadata = JSON.parse(await readFile(new URL('metadata.json', shards), 'utf8'));
+ const { files, projectCount } = JSON.parse(await readFile(new URL('manifest.json', shards), 'utf8'));
+ const projects = new Array(projectCount);
+ const currentWeek = weekStart(metadata.periodEnd);
+ for (const { file } of files) {
+  const rows = gunzipSync(await readFile(new URL(file, shards))).toString('utf8').split('\n');
+  for (const row of rows) {
+   if (!row) continue;
+   const { order, project } = JSON.parse(row);
+   // Replay uses the historical archive. The live weekly check only needs this week's days.
+   project.history = project.history.filter(day => day.date >= currentWeek);
+   projects[order] = project;
+  }
+ }
+ assert.equal(projects.filter(Boolean).length, projectCount);
+ return { ...metadata, projects };
+}
+const latest = await readLatestFixture();
 const historical=JSON.parse(await readFile(new URL('../public/data/history.json',import.meta.url),'utf8'));
 test('historical replay agrees with source daily sums without changing actual metadata dates',()=>{
  const date='2025-12-31',result=replayHistory(latest,historical,date);
